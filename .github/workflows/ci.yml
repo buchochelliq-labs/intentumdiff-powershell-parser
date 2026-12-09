@@ -11,6 +11,8 @@ permissions:
 jobs:
   ci:
     uses: buchochelliq-labs/intentumdiff-plugin-sdk/.github/workflows/parser-ci.yml@main
+    with:
+      enforce-compliance-tests: true
     secrets: inherit
 
   windows-arm64-component-load:
@@ -42,10 +44,11 @@ jobs:
           $components = @(Get-ChildItem -Path wasm -Filter *.wasm -File)
           if ($components.Count -ne 1) { throw "Expected one parser Wasm component, found $($components.Count)" }
 
-          # Match the immutable parser bytes of the reviewed 0.0.3 candidate (powershell-parser #9;
-          # previously registry #13 / Core #187). Move this pin with every reviewed component change.
+          # Match the immutable parser bytes of the reviewed 0.0.3 candidate (powershell-parser #10,
+          # plugin SDK v0.0.3-beta.1; previously #9, registry #13 / Core #187). Move this pin with
+          # every reviewed component change.
           $actual = (Get-FileHash -Algorithm SHA256 $components[0].FullName).Hash.ToLowerInvariant()
-          $expected = 'b47cff15ae39f73f753c26babb7fabb393089c3dac1dc1d1ef43d1aba49e3ff0'
+          $expected = 'e665b3299477156081b9e60c01a25879ed34e2aee4d53fe270d70b8b14842868'
           if ($actual -ne $expected) { throw "Unreviewed PowerShell Wasm: expected $expected, got $actual" }
 
           # This job is no longer gated on vulnerable Wasmtime 47.0.3. The
