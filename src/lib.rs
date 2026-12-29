@@ -108,6 +108,9 @@ const SEMANTIC_TYPES: &[&str] = &[
     "type_identifier",
     "command_parameter",
     "generic_token",
+    // `--%` and the rest of its line, which the command gets as it is.
+    "stop_parsing",
+    "verbatim_command_argument",
     "block_name",
     // Attributes & data
     "attribute",
@@ -547,9 +550,15 @@ mod tests {
 
     #[test]
     fn a_change_to_such_an_argument_changes_the_tree() {
-        let hash = |source: &str| {
-            let tree: serde_json::Value = serde_json::from_str(&process_impl(source)).unwrap();
-            tree["structural_hash"].as_str().expect(source).to_string()
+        // What the engine compares: a hash can hold text that no node shows.
+        let shown = |source: &str| {
+            fn walk(node: &serde_json::Value, out: &mut Vec<(String, String)>) {
+                out.push((node["node_type"].to_string(), node["label"].to_string()));
+                node["children"].as_array().into_iter().flatten().for_each(|child| walk(child, out));
+            }
+            let mut out = Vec::new();
+            walk(&serde_json::from_str(&process_impl(source)).unwrap(), &mut out);
+            out
         };
         for (old, new) in [
             ("Import-Module $PSScriptRoot\\..\\build.ps1", "Import-Module $PSScriptRoot\\..\\built.ps1"),
@@ -563,8 +572,12 @@ mod tests {
             ("[A+B]::C", "[A.B]::C"),
             ("f -Be $c.D(1).E", "f -Be $c.D(2).E"),
             ("function f { param($x) $x }", "function f { param($x) $y }"),
+            // Behind `--%` everything is text, a `#` too.
+            ("cmd --% # hello", "cmd --% # goodbye"),
+            ("f $a\\b\ncmd --% # hello", "f $a\\b\ncmd --% # goodbye"),
+            ("f $a\\b\ncmd --% /p2 $x\\y, z # hello", "f $a\\b\ncmd --% /p2 $x\\y, z # goodbye"),
         ] {
-            assert_ne!(hash(old), hash(new), "{old} / {new}");
+            assert_ne!(shown(old), shown(new), "{old} / {new}");
         }
     }
 

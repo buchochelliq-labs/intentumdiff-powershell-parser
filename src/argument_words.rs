@@ -368,6 +368,12 @@ impl Words<'_> {
                     }
                     at += 1;
                 }
+                b'-' if mode == Mode::Arguments && starts && self.source[at..].starts_with(b"--%") => {
+                    // The rest of the line goes to the command as it is.
+                    while !matches!(self.byte(at), 0 | b'\r' | b'\n') {
+                        at += 1;
+                    }
+                }
                 b'-' if mode == Mode::Arguments && starts && (next == b'-' || is_word(next) && !next.is_ascii_digit()) => {
                     // `-p2` and `--color=never`.
                     at += 1;
