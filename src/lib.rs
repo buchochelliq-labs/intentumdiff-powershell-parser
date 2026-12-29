@@ -52,6 +52,7 @@ const SEMANTIC_TYPES: &[&str] = &[
     "class_statement",
     "enum_statement",
     "method_statement",
+    "class_property_definition",
     // Parameters
     "param_block",
     "parameter",
@@ -72,6 +73,9 @@ const SEMANTIC_TYPES: &[&str] = &[
     "throw_statement",
     "break_statement",
     "continue_statement",
+    // What the grammar calls `return`, `break`, `continue`, `throw` and `exit`.
+    "flow_control_statement",
+    "do_statement",
     "pipeline_statement",
     "command",
     // Expressions
@@ -94,6 +98,15 @@ const SEMANTIC_TYPES: &[&str] = &[
     "comparison_operator",
     "assignement_operator",
     "format_operator",
+    "file_redirection_operator",
+    "merging_redirection_operator",
+    // Names: of a class, property, method or member (`$x.Name`), of a type (`[int]`), of a
+    // command parameter (`-Force`), and an argument without quotes (`Get-Item name`).
+    "simple_name",
+    "type_identifier",
+    "command_parameter",
+    "generic_token",
+    "block_name",
     // Attributes & data
     "attribute",
     "script_block",
@@ -115,7 +128,7 @@ fn label_for(node: &CstNode) -> String {
         "function_statement" | "method_statement" => {
             for child in &node.children {
                 if child.node_type == "function_name"
-                    || child.node_type == "method_name"
+                    || child.node_type == "simple_name"
                     || child.node_type == "identifier"
                 {
                     return child.text_or_empty().to_string();
@@ -124,8 +137,7 @@ fn label_for(node: &CstNode) -> String {
         }
         "class_statement" | "enum_statement" => {
             for child in &node.children {
-                if child.node_type == "class_name"
-                    || child.node_type == "enum_name"
+                if child.node_type == "simple_name"
                     || child.node_type == "identifier"
                     || child.node_type == "type_identifier"
                 {
@@ -133,7 +145,7 @@ fn label_for(node: &CstNode) -> String {
                 }
             }
         }
-        "assignment_statement" => {
+        "class_property_definition" | "script_parameter" | "class_method_parameter" => {
             for child in &node.children {
                 if child.node_type == "variable" {
                     return child.text_or_empty().to_string();
@@ -200,6 +212,50 @@ const MAX_TREE_DEPTH: usize = 256;
 /// Deepest JSON nesting the host reads back from a plugin (serde_json's default recursion
 /// limit). A deeper tree is reported as an error envelope instead of output the host rejects.
 const MAX_OUTPUT_JSON_DEPTH: usize = 128;
+
+/// Grammar levels that only mean something when they hold more than one operand.
+///
+/// The grammar has one node per precedence level, so the lone `1` in `$a = 1` sits under eleven
+/// of them. Sixty JSON levels are soon used up that way: two nested script blocks around an
+/// ordinary command were deeper than the host reads, and the file could not be reviewed.
+fn is_expression_level(kind: &str) -> bool {
+    const LEVELS: &[&str] = &[
+        "logical", "bitwise", "comparison", "additive", "multiplicative", "format", "range",
+    ];
+    if matches!(
+        kind,
+        "pipeline_chain"
+            | "left_assignment_expression"
+            | "array_literal_expression"
+            | "unary_expression"
+            | "script_block_body"
+            | "argument_expression"
+    ) {
+        return true;
+    }
+    kind.strip_suffix("_argument_expression")
+        .or_else(|| kind.strip_suffix("_expression"))
+        .is_some_and(|level| LEVELS.contains(&level))
+}
+
+/// Put the only operand in the place of a level that adds nothing to it, and give a method the
+/// name the engine has for it. The spans have to be
+/// equal for the first: then the level has no token of its own, such as the `-` of `-$x` or the `,` of `,1`.
+fn simplify(mut node: CstNode) -> CstNode {
+    node.children = node.children.into_iter().map(simplify).collect();
+    // The engine knows a method of a class under this name.
+    if node.node_type == "class_method_definition" {
+        node.node_type = "method_statement".to_string();
+    }
+    let span = |n: &CstNode| (n.start_line, n.start_col, n.end_line, n.end_col);
+    if is_expression_level(&node.node_type)
+        && node.children.len() == 1
+        && span(&node) == span(&node.children[0])
+    {
+        return node.children.remove(0);
+    }
+    node
+}
 
 fn error_envelope(message: &str) -> String {
     serde_json::json!({ "error": message }).to_string()
@@ -276,7 +332,7 @@ fn parse_source(source: &str) -> Result<CstNode, String> {
     if depth > MAX_TREE_DEPTH {
         return Err(format!("PowerShell syntax tree nests {depth} levels deep (limit {MAX_TREE_DEPTH})"));
     }
-    Ok(node_to_cst(tree.root_node(), source.as_bytes()))
+    Ok(simplify(node_to_cst(tree.root_node(), source.as_bytes())))
 }
 
 /// The tree for empty or whitespace-only input: the grammar's root with no children. The
@@ -608,6 +664,46 @@ mod tests {
         let tree = parse_tree("$x += 1.5\n");
         assert_eq!(labels_for_type(&tree, "real_literal"), vec!["1.5"]);
         assert_eq!(labels_for_type(&tree, "assignement_operator"), vec!["+="]);
+    }
+
+    /// Two nested script blocks, as in every Pester test, were deeper than the host reads.
+    #[test]
+    fn nested_script_blocks_stay_far_from_the_depth_limit() {
+        let mut source = "$x | Should -Be 3\n".to_string();
+        for _ in 0..4 {
+            source = format!("Describe \"d\" {{\n  foreach ($i in 1, 2) {{ if ($i -lt 3) {{\n{source}  }} }}\n}}\n");
+        }
+        let out = process_impl(&source);
+        assert!(json_depth(&out) < MAX_OUTPUT_JSON_DEPTH, "depth {}", json_depth(&out));
+        assert_eq!(labels_for_type(&parse_tree(&source), "command").len(), 5);
+    }
+
+    #[test]
+    fn a_level_stays_when_it_has_a_token_of_its_own() {
+        let list = |source: &str| {
+            let mut out = Vec::new();
+            projection(&parse_tree(source), &mut out);
+            out
+        };
+        assert!(find_type(&parse_tree("$a = 1, 2\n"), "array_literal_expression").is_some());
+        assert!(find_type(&parse_tree("$a = 1\n"), "array_literal_expression").is_none());
+        assert_ne!(list("$a = ,1\n"), list("$a = 1\n"));
+        assert_ne!(list("$a = -$b\n"), list("$a = $b\n"));
+    }
+
+    #[test]
+    fn names_are_in_the_tree() {
+        let tree = parse_tree(
+            "class Shop : Base {\n  [int]$Size\n  [void] Open([int]$n) { return }\n}\n$s.Close(1)\nGet-Item file -Force\n",
+        );
+        assert_eq!(labels_for_type(&tree, "class_statement"), ["Shop"]);
+        assert_eq!(labels_for_type(&tree, "class_property_definition"), ["$Size"]);
+        let method = find_type(&tree, "method_statement").expect("method");
+        assert_eq!((method.label.as_str(), method.parent_type.as_deref()), ("Open", Some("Shop")));
+        assert_eq!(labels_for_type(&tree, "flow_control_statement"), ["return"]);
+        assert!(labels_for_type(&tree, "simple_name").contains(&"Close".to_string()));
+        assert_eq!(labels_for_type(&tree, "generic_token"), ["file"]);
+        assert_eq!(labels_for_type(&tree, "command_parameter"), ["-Force"]);
     }
 
     // Controls: token-separating spacing stays layout-only; identity is byte-identical.
