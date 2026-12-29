@@ -250,6 +250,76 @@ fn is_expression_level(kind: &str) -> bool {
         .is_some_and(|level| LEVELS.contains(&level))
 }
 
+/// `$a-b` is one argument and `$a -b` are two. The grammar reads two either way, and only a space
+/// that no node shows tells them apart. Arguments that touch become one word here.
+///
+/// PowerShell itself begins a new argument at a `{`, after a `}`, and at the `(` behind `-Name`.
+/// There the space says nothing.
+fn join_touching_arguments(node: &mut CstNode, lines: &[&str]) {
+    for child in &mut node.children {
+        join_touching_arguments(child, lines);
+    }
+    if node.node_type != "command_elements" {
+        return;
+    }
+    let text = |from: (u32, u32), to: (u32, u32)| -> Option<String> {
+        let line = |row: u32| lines.get(row as usize).copied();
+        if from.0 == to.0 {
+            return line(from.0)?.get(from.1 as usize..to.1 as usize).map(str::to_string);
+        }
+        let mut out = line(from.0)?.get(from.1 as usize..)?.to_string();
+        for row in from.0 + 1..to.0 {
+            out.push('\n');
+            out.push_str(line(row)?);
+        }
+        out.push('\n');
+        out.push_str(line(to.0)?.get(..to.1 as usize)?);
+        Some(out)
+    };
+    let mut joined: Vec<CstNode> = Vec::with_capacity(node.children.len());
+    for next in std::mem::take(&mut node.children) {
+        // The grammar's separator may be empty, as in `$a+b`.
+        let empty = (next.start_line, next.start_col) == (next.end_line, next.end_col);
+        if empty && next.node_type == "command_argument_sep" {
+            continue;
+        }
+        // In `$a.B(1)-c` the word starts at `$a`.
+        let list = joined.pop_if(|last| last.node_type == "argument_list");
+        let whole = joined.last().and_then(|last| {
+            let is_argument = |node: &CstNode| {
+                !matches!(node.node_type.as_str(), "command_argument_sep" | "redirection" | "argument_list" | "stop_parsing")
+            };
+            let (middle, end) = match &list {
+                Some(list) => (text((list.start_line, list.start_col), (list.end_line, list.end_col))?, list),
+                None => (String::new(), last),
+            };
+            let touch = (end.end_line, end.end_col) == (next.start_line, next.start_col);
+            if !touch || !is_argument(last) || !is_argument(&next) {
+                return None;
+            }
+            let first = text((last.start_line, last.start_col), (last.end_line, last.end_col))?;
+            let second = text((next.start_line, next.start_col), (next.end_line, next.end_col))?;
+            let apart = first.starts_with('{')
+                || second.starts_with(['{', ','])
+                || last.node_type == "command_parameter" && second.starts_with('(');
+            (!apart && !first.is_empty() && !second.is_empty()).then(|| first + &middle + &second)
+        });
+        match (whole, joined.last_mut()) {
+            (Some(whole), Some(last)) => {
+                last.node_type = "generic_token".to_string();
+                last.children.clear();
+                last.text = Some(whole);
+                (last.end_line, last.end_col) = (next.end_line, next.end_col);
+            }
+            _ => {
+                joined.extend(list);
+                joined.push(next);
+            }
+        }
+    }
+    node.children = joined;
+}
+
 /// Put the only operand in the place of a level that adds nothing to it, and give a method the
 /// name the engine has for it. The spans have to be
 /// equal for the first: then the level has no token of its own, such as the `-` of `-$x` or the `,` of `,1`.
@@ -348,12 +418,13 @@ fn parse_source(source: &str) -> Result<(CstNode, bool), String> {
     parser
         .set_language(&lang)
         .map_err(|_| "Failed to load PowerShell grammar".to_string())?;
+    // Only the shape comes from a rewritten text: `node_to_cst` below takes every node's text from
+    // the original.
+    let words = argument_words::without_false_comments(source);
     let mut tree = parser
-        .parse(source, None)
+        .parse(words.as_deref().unwrap_or(source), None)
         .ok_or_else(|| "Parse failed".to_string())?;
     if tree.root_node().has_error() {
-        // Only the shape comes from the readable text: `node_to_cst` below takes every node's
-        // text from the original.
         let readable = argument_words::readable(source).and_then(|text| parser.parse(text, None));
         if let Some(readable) = readable.filter(|tree| !tree.root_node().has_error()) {
             tree = readable;
@@ -363,7 +434,10 @@ fn parse_source(source: &str) -> Result<(CstNode, bool), String> {
     if depth > MAX_TREE_DEPTH {
         return Err(format!("PowerShell syntax tree nests {depth} levels deep (limit {MAX_TREE_DEPTH})"));
     }
-    Ok((simplify(node_to_cst(tree.root_node(), source.as_bytes())), tree.root_node().has_error()))
+    let mut root = node_to_cst(tree.root_node(), source.as_bytes());
+    let lines: Vec<&str> = source.split('\n').collect();
+    join_touching_arguments(&mut root, &lines);
+    Ok((simplify(root), tree.root_node().has_error()))
 }
 
 /// The tree for empty or whitespace-only input: the grammar's root with no children. The
@@ -572,12 +646,47 @@ mod tests {
             ("[A+B]::C", "[A.B]::C"),
             ("f -Be $c.D(1).E", "f -Be $c.D(2).E"),
             ("function f { param($x) $x }", "function f { param($x) $y }"),
+            // One argument, and an argument with a switch.
+            ("a $b-c", "a $b -c"),
+            ("a $b.C-d", "a $b.C -d"),
+            ("a ${b}-c", "a ${b} -c"),
+            ("a \"x\"-c", "a \"x\" -c"),
+            ("a (b)-c", "a (b) -c"),
+            ("a -n:$x-c", "a -n:$x -c"),
+            ("a [int]-c", "a [int] -c"),
+            ("a $b+c", "a $b +c"),
+            ("a $b.C(1)-c", "a $b.C(1) -c"),
+            ("a $b.C(1)(2)", "a $b.C(1) (2)"),
+            // A `#` inside a word, and a comment.
+            ("a $b#c", "a $b #c"),
+            ("a $b#c", "a $b#d"),
+            ("a -b#c", "a -b #c"),
+            ("a $b.C#c d", "a $b.C#c e"),
             // Behind `--%` everything is text, a `#` too.
             ("cmd --% # hello", "cmd --% # goodbye"),
             ("f $a\\b\ncmd --% # hello", "f $a\\b\ncmd --% # goodbye"),
             ("f $a\\b\ncmd --% /p2 $x\\y, z # hello", "f $a\\b\ncmd --% /p2 $x\\y, z # goodbye"),
         ] {
             assert_ne!(shown(old), shown(new), "{old} / {new}");
+        }
+    }
+
+    #[test]
+    fn arguments_that_touch_are_one_word_with_its_text() {
+        for (source, word) in [("a $b-c", "$b-c"), ("a \"é\"-c", "\"é\"-c"), ("a $b#c", "$b#c"), ("a (b)-c", "(b)-c")] {
+            let tree: serde_json::Value = serde_json::from_str(&process_impl(source)).unwrap();
+            let mut found = Vec::new();
+            leaves(&tree, &mut found);
+            assert!(found.iter().any(|leaf| leaf == word), "{source}: {found:?}");
+        }
+        // Here PowerShell starts a new argument with or without a space, or a comment.
+        let hash = |source: &str| {
+            let tree: serde_json::Value = serde_json::from_str(&process_impl(source)).unwrap();
+            tree["children"].to_string().matches("generic_token").count()
+        };
+        for source in ["It \"x\"{ 1 }", "It -Skip{ 1 }", "f -p($x)", "f (b)#c", "$x = $b#c", "f $x>$y"] {
+            assert_eq!(hash(source), 0, "{source}");
+            assert_eq!(argument_words::without_false_comments(source), None, "{source}");
         }
     }
 

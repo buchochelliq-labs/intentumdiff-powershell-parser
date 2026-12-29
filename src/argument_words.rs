@@ -39,7 +39,23 @@ const BEFORE_A_STATEMENT: &[&str] = &[
 const MAX_NESTING: usize = 100;
 
 pub(crate) fn readable(source: &str) -> Option<String> {
-    let mut words = Words { source: source.as_bytes(), out: source.as_bytes().to_vec(), nesting: 0, too_deep: false };
+    rewritten(source, false)
+}
+
+/// The source with each argument that has a `#` inside, such as `$name#1`, written as a plain
+/// word. The grammar takes that `#` for a comment and does not call it an error, so this is for
+/// every file.
+pub(crate) fn without_false_comments(source: &str) -> Option<String> {
+    let inside = |pair: &[u8]| pair[1] == b'#' && !is_blank(pair[0]);
+    if !source.as_bytes().windows(2).any(inside) {
+        return None;
+    }
+    rewritten(source, true)
+}
+
+fn rewritten(source: &str, only_false_comments: bool) -> Option<String> {
+    let out = source.as_bytes().to_vec();
+    let mut words = Words { source: source.as_bytes(), out, only_false_comments, nesting: 0, too_deep: false };
     let mut at = 0;
     while at < words.source.len() {
         at = words.code(at, false, false);
@@ -66,11 +82,44 @@ fn ends_word(byte: u8) -> bool {
 struct Words<'a> {
     source: &'a [u8],
     out: Vec<u8>,
+    only_false_comments: bool,
     nesting: usize,
     too_deep: bool,
 }
 
 impl Words<'_> {
+    /// Writes `byte` for the grammar, where the author wrote something else.
+    fn write(&mut self, range: std::ops::Range<usize>, byte: u8) {
+        if !self.only_false_comments {
+            self.out[range].fill(byte);
+        }
+    }
+
+    /// The end of the argument that starts at `start`, if it has a `#` inside. After a string or a
+    /// closed bracket a `#` starts a comment, so an argument that begins with one is not meant.
+    fn word_with_hash(&mut self, start: usize) -> Option<usize> {
+        if !matches!(self.byte(start), b'$' | b'@' | b'-' | b'[') || matches!(self.byte(start + 1), b'"' | b'\'') {
+            return None;
+        }
+        let (mut at, mut found) = (start, false);
+        while at < self.source.len() {
+            at = match self.byte(at) {
+                byte if is_blank(byte) || b";|,)}&{".contains(&byte) && !(byte == b'{' && self.byte(at - 1) == b'$') => break,
+                b'(' => self.nested(|words| words.bracketed(at + 1, b')')),
+                b'{' => self.nested(|words| words.bracketed(at + 1, b'}')),
+                b'[' => self.nested(|words| words.bracketed(at + 1, b']')),
+                b'"' => self.expandable(at + 1),
+                b'\'' => self.verbatim(at + 1),
+                byte => {
+                    found |= byte == b'#';
+                    at + 1
+                }
+            };
+        }
+        let end = at.min(self.source.len());
+        (found && !self.source[start..end].contains(&b'\n')).then_some(end)
+    }
+
     /// The byte at `at`, or 0 past the end.
     fn byte(&self, at: usize) -> u8 {
         self.source.get(at).copied().unwrap_or(0)
@@ -198,7 +247,7 @@ impl Words<'_> {
         }
         let at = at.min(self.source.len());
         if one_word && !self.source[start..at].contains(&b'\n') {
-            self.out[start..at].fill(b'a');
+            self.write(start..at, b'a');
             return at;
         }
         // The brackets are read again, for the commands inside them.
@@ -248,6 +297,14 @@ impl Words<'_> {
                 _ => {}
             }
             let starts = gap || last == b',' && mode == Mode::Arguments;
+            if starts && mode == Mode::Arguments && !self.source[at..].starts_with(b"--%") {
+                if let Some(end) = self.word_with_hash(at) {
+                    self.out[at..end].fill(b'a');
+                    (word, gap, last) = (true, false, b'a');
+                    at = end;
+                    continue;
+                }
+            }
             let follows_word = std::mem::take(&mut word);
             let previous = if at == 0 { 0 } else { self.byte(at - 1) };
             gap = false;
@@ -289,7 +346,7 @@ impl Words<'_> {
                     let end = self.after_trivia(at + 1);
                     if mode == Mode::Arguments && end > at + 1 && self.byte(end) == b'}' && is_blank(next) {
                         // The grammar wants a statement in a block that is not `{}`.
-                        self.out[at + 1] = b';';
+                        self.write(at + 1..at + 2, b';');
                     }
                     (at, mode) = (self.nested(|words| words.code(at + 1, previous == b'@', false)), after_value);
                 }
@@ -303,7 +360,7 @@ impl Words<'_> {
                         }
                         if !matches!(self.byte(end), 0 | b'\r' | b'\n' | b';' | b'}' | b'#') {
                             // The grammar wants a separator between `param(…)` and the body.
-                            self.out[at] = b';';
+                            self.write(at..at + 1, b';');
                             (mode, gap) = (Mode::Start, true);
                             at += 1;
                         }
@@ -316,9 +373,9 @@ impl Words<'_> {
                         end += 1;
                     }
                     if self.byte(end) == b']' && !next.is_ascii_digit() {
-                        for byte in &mut self.out[at + 1..end] {
-                            if *byte == b'+' {
-                                *byte = b'_';
+                        for index in at + 1..end {
+                            if self.byte(index) == b'+' {
+                                self.write(index..index + 1, b'_');
                             }
                         }
                         at = end;
@@ -331,7 +388,7 @@ impl Words<'_> {
                     // `$x.Foreach(…)`, a method with the name of a keyword.
                     let end = self.word_end(at + 1);
                     if self.byte(end) == b'(' && is_one_of(&self.source[at + 1..end], KEYWORDS) {
-                        self.out[at + 1] = b'X';
+                        self.write(at + 1..at + 2, b'X');
                     }
                     word = mode == Mode::Arguments;
                     at = end;
@@ -363,7 +420,7 @@ impl Words<'_> {
                 }
                 b',' if mode == Mode::Arguments => {
                     if follows_word {
-                        self.out[at] = b'_';
+                        self.write(at..at + 1, b'_');
                         word = true;
                     }
                     at += 1;
@@ -379,7 +436,7 @@ impl Words<'_> {
                     at += 1;
                     while !(ends_word(self.byte(at)) || self.byte(at) == b':') {
                         if !(matches!(self.byte(at), b'-' | b'?' | b'_') || self.byte(at).is_ascii_alphabetic()) {
-                            self.out[at] = b'_';
+                            self.write(at..at + 1, b'_');
                         }
                         at += 1;
                     }
