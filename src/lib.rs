@@ -3,6 +3,8 @@
 //! Handles `.ps1`, `.psm1`, `.psd1` files.
 //! The plugin parses source with tree-sitter-powershell inside Rust/Wasm.
 
+mod argument_words;
+
 use intentumdiff_plugin_sdk::{
     cst::CstNode,
     hash::structural_hash_with_memo,
@@ -106,6 +108,9 @@ const SEMANTIC_TYPES: &[&str] = &[
     "type_identifier",
     "command_parameter",
     "generic_token",
+    // `--%` and the rest of its line, which the command gets as it is.
+    "stop_parsing",
+    "verbatim_command_argument",
     "block_name",
     // Attributes & data
     "attribute",
@@ -206,12 +211,19 @@ use intentumdiff_plugin_sdk::ts_convert::{convert_semantic_classed, node_to_cst}
 
 /// Deepest tree-sitter tree the recursive CST conversion will walk. Some inputs nest one
 /// level per character or line (`[[[[`, `((((`), and a few thousand levels overflow the
-/// stack, which in the Wasm sandbox is a trap rather than an error. Real files nest far less.
-const MAX_TREE_DEPTH: usize = 256;
+/// stack, which in the Wasm sandbox is a trap rather than an error. In the sandbox the stack
+/// holds about 800 levels, so this leaves half of it free.
+const MAX_TREE_DEPTH: usize = 400;
 
-/// Deepest JSON nesting the host reads back from a plugin (serde_json's default recursion
-/// limit). A deeper tree is reported as an error envelope instead of output the host rejects.
-const MAX_OUTPUT_JSON_DEPTH: usize = 128;
+/// Deepest JSON nesting of the output: two levels for each node of the deepest tree. The engine
+/// reads far deeper ones and cuts them itself (core #428). Before that it read 128 levels, and a
+/// file with a chain of forty calls was refused either way.
+const MAX_OUTPUT_JSON_DEPTH: usize = 2 * MAX_TREE_DEPTH + 2;
+
+/// The same limit for a file with syntax errors, where deep nesting is mostly the grammar's
+/// recovery and not something the author wrote. It is the depth every JSON reader takes, and
+/// the depth the SDK's hostile-input check reads.
+const MAX_BROKEN_JSON_DEPTH: usize = 128;
 
 /// Grammar levels that only mean something when they hold more than one operand.
 ///
@@ -238,6 +250,76 @@ fn is_expression_level(kind: &str) -> bool {
         .is_some_and(|level| LEVELS.contains(&level))
 }
 
+/// `$a-b` is one argument and `$a -b` are two. The grammar reads two either way, and only a space
+/// that no node shows tells them apart. Arguments that touch become one word here.
+///
+/// PowerShell itself begins a new argument at a `{`, after a `}`, and at the `(` behind `-Name`.
+/// There the space says nothing.
+fn join_touching_arguments(node: &mut CstNode, lines: &[&str]) {
+    for child in &mut node.children {
+        join_touching_arguments(child, lines);
+    }
+    if node.node_type != "command_elements" {
+        return;
+    }
+    let text = |from: (u32, u32), to: (u32, u32)| -> Option<String> {
+        let line = |row: u32| lines.get(row as usize).copied();
+        if from.0 == to.0 {
+            return line(from.0)?.get(from.1 as usize..to.1 as usize).map(str::to_string);
+        }
+        let mut out = line(from.0)?.get(from.1 as usize..)?.to_string();
+        for row in from.0 + 1..to.0 {
+            out.push('\n');
+            out.push_str(line(row)?);
+        }
+        out.push('\n');
+        out.push_str(line(to.0)?.get(..to.1 as usize)?);
+        Some(out)
+    };
+    let mut joined: Vec<CstNode> = Vec::with_capacity(node.children.len());
+    for next in std::mem::take(&mut node.children) {
+        // The grammar's separator may be empty, as in `$a+b`.
+        let empty = (next.start_line, next.start_col) == (next.end_line, next.end_col);
+        if empty && next.node_type == "command_argument_sep" {
+            continue;
+        }
+        // In `$a.B(1)-c` the word starts at `$a`.
+        let list = joined.pop_if(|last| last.node_type == "argument_list");
+        let whole = joined.last().and_then(|last| {
+            let is_argument = |node: &CstNode| {
+                !matches!(node.node_type.as_str(), "command_argument_sep" | "redirection" | "argument_list" | "stop_parsing")
+            };
+            let (middle, end) = match &list {
+                Some(list) => (text((list.start_line, list.start_col), (list.end_line, list.end_col))?, list),
+                None => (String::new(), last),
+            };
+            let touch = (end.end_line, end.end_col) == (next.start_line, next.start_col);
+            if !touch || !is_argument(last) || !is_argument(&next) {
+                return None;
+            }
+            let first = text((last.start_line, last.start_col), (last.end_line, last.end_col))?;
+            let second = text((next.start_line, next.start_col), (next.end_line, next.end_col))?;
+            let apart = first.starts_with('{')
+                || second.starts_with(['{', ','])
+                || last.node_type == "command_parameter" && second.starts_with('(');
+            (!apart && !first.is_empty() && !second.is_empty()).then(|| first + &middle + &second)
+        });
+        match (whole, joined.last_mut()) {
+            (Some(whole), Some(last)) => {
+                last.node_type = "generic_token".to_string();
+                last.children.clear();
+                last.text = Some(whole);
+                (last.end_line, last.end_col) = (next.end_line, next.end_col);
+            }
+            _ => {
+                joined.extend(list);
+                joined.push(next);
+            }
+        }
+    }
+    node.children = joined;
+}
+
 /// Put the only operand in the place of a level that adds nothing to it, and give a method the
 /// name the engine has for it. The spans have to be
 /// equal for the first: then the level has no token of its own, such as the `-` of `-$x` or the `,` of `,1`.
@@ -246,6 +328,15 @@ fn simplify(mut node: CstNode) -> CstNode {
     // The engine knows a method of a class under this name.
     if node.node_type == "class_method_definition" {
         node.node_type = "method_statement".to_string();
+    }
+    // The space in front of an argument: one space and five say the same. The `:` of `-Name:x`
+    // has the same type and stays.
+    if node.node_type == "command_argument_sep"
+        && node.children.iter().all(|space| space.node_type == " ")
+        && node.text_or_empty().trim().is_empty()
+    {
+        node.children.clear();
+        node.text = Some(" ".to_string());
     }
     let span = |n: &CstNode| (n.start_line, n.start_col, n.end_line, n.end_col);
     if is_expression_level(&node.node_type)
@@ -309,30 +400,44 @@ fn json_depth(text: &str) -> usize {
     max
 }
 
-fn bounded_output(json: String) -> String {
+fn bounded_output(json: String, has_errors: bool) -> String {
+    let limit = if has_errors { MAX_BROKEN_JSON_DEPTH } else { MAX_OUTPUT_JSON_DEPTH };
     let depth = json_depth(&json);
-    if depth > MAX_OUTPUT_JSON_DEPTH {
+    if depth > limit {
         return error_envelope(&format!(
-            "PowerShell semantic tree nests {depth} JSON levels deep (limit {MAX_OUTPUT_JSON_DEPTH})"
+            "PowerShell semantic tree nests {depth} JSON levels deep (limit {limit})"
         ));
     }
     json
 }
 
-fn parse_source(source: &str) -> Result<CstNode, String> {
+/// The syntax tree, and whether the grammar found errors in the file.
+fn parse_source(source: &str) -> Result<(CstNode, bool), String> {
     let mut parser = tree_sitter::Parser::new();
     let lang = tree_sitter_powershell::LANGUAGE.into();
     parser
         .set_language(&lang)
         .map_err(|_| "Failed to load PowerShell grammar".to_string())?;
-    let tree = parser
-        .parse(source, None)
+    // Only the shape comes from a rewritten text: `node_to_cst` below takes every node's text from
+    // the original.
+    let words = argument_words::without_false_comments(source);
+    let mut tree = parser
+        .parse(words.as_deref().unwrap_or(source), None)
         .ok_or_else(|| "Parse failed".to_string())?;
+    if tree.root_node().has_error() {
+        let readable = argument_words::readable(source).and_then(|text| parser.parse(text, None));
+        if let Some(readable) = readable.filter(|tree| !tree.root_node().has_error()) {
+            tree = readable;
+        }
+    }
     let depth = tree_depth(tree.root_node());
     if depth > MAX_TREE_DEPTH {
         return Err(format!("PowerShell syntax tree nests {depth} levels deep (limit {MAX_TREE_DEPTH})"));
     }
-    Ok(simplify(node_to_cst(tree.root_node(), source.as_bytes())))
+    let mut root = node_to_cst(tree.root_node(), source.as_bytes());
+    let lines: Vec<&str> = source.split('\n').collect();
+    join_touching_arguments(&mut root, &lines);
+    Ok((simplify(root), tree.root_node().has_error()))
 }
 
 /// The tree for empty or whitespace-only input: the grammar's root with no children. The
@@ -352,7 +457,7 @@ fn empty_root(root: &CstNode) -> SemanticNode {
 }
 
 fn process_impl(source: &str) -> String {
-    let root: CstNode = match parse_source(source) {
+    let (root, has_errors) = match parse_source(source) {
         Ok(n) => n,
         Err(e) => return error_envelope(&e),
     };
@@ -363,7 +468,7 @@ fn process_impl(source: &str) -> String {
         None => return r#"{"error":"Empty semantic tree"}"#.to_string(),
     };
     match serde_json::to_string(&sem) {
-        Ok(s) => bounded_output(s),
+        Ok(s) => bounded_output(s, has_errors),
         Err(e) => format!(r#"{{"error":"Serialisation error: {}"}}"#, e),
     }
 }
@@ -477,6 +582,153 @@ mod tests {
             "".to_string(),
         );
         assert_eq!(r.as_str(), "");
+    }
+
+    fn error_free(node: &serde_json::Value) -> bool {
+        !matches!(node["node_type"].as_str(), Some("ERROR" | "MISSING"))
+            && node["children"].as_array().is_none_or(|children| children.iter().all(error_free))
+    }
+
+    fn leaves(node: &serde_json::Value, out: &mut Vec<String>) {
+        match node["children"].as_array().filter(|children| !children.is_empty()) {
+            Some(children) => children.iter().for_each(|child| leaves(child, out)),
+            None => out.push(node["label"].as_str().unwrap_or_default().to_string()),
+        }
+    }
+
+    #[test]
+    fn arguments_the_grammar_does_not_read_are_words() {
+        for (source, argument) in [
+            ("Import-Module $PSScriptRoot\\..\\build.ps1", "$PSScriptRoot\\..\\build.ps1"),
+            ("Get-Item -Path $env:temp\\Config -Force", "$env:temp\\Config"),
+            ("$x = Join-Path $root/Modules", "$root/Modules"),
+            ("$x | Should -Be $c.GetNetworkCredential().Password", "$c.GetNetworkCredential().Password"),
+            ("Format-Wide -ExcludeProperty Beta, C", "C"),
+            ("Get-Command test1, test2, test-1, test", "test"),
+            ("& git -C $staging apply -p2 --whitespace=nowarn", "--whitespace=nowarn"),
+            ("($a -band $b).Foreach($c)", "Foreach"),
+            ("[A.Platform+Kind]::Value", "Platform+Kind"),
+            ("Get-It > $temp\\out.txt", "$temp\\out.txt"),
+            ("function f { param($x) $x + 1 }", "$x"),
+            ("It 'i2' { }", "'i2'"),
+        ] {
+            let tree: serde_json::Value = serde_json::from_str(&process_impl(source)).unwrap();
+            let (_, has_errors) = parse_source(source).unwrap();
+            assert!(!has_errors, "{source}");
+            assert!(error_free(&tree), "{source}: {tree}");
+            let mut found = Vec::new();
+            leaves(&tree, &mut found);
+            assert!(found.iter().any(|leaf| leaf.contains(argument)), "{source}: {found:?}");
+        }
+    }
+
+    #[test]
+    fn a_change_to_such_an_argument_changes_the_tree() {
+        // What the engine compares: a hash can hold text that no node shows.
+        let shown = |source: &str| {
+            fn walk(node: &serde_json::Value, out: &mut Vec<(String, String)>) {
+                out.push((node["node_type"].to_string(), node["label"].to_string()));
+                node["children"].as_array().into_iter().flatten().for_each(|child| walk(child, out));
+            }
+            let mut out = Vec::new();
+            walk(&serde_json::from_str(&process_impl(source)).unwrap(), &mut out);
+            out
+        };
+        for (old, new) in [
+            ("Import-Module $PSScriptRoot\\..\\build.ps1", "Import-Module $PSScriptRoot\\..\\built.ps1"),
+            ("Import-Module $PSScriptRoot\\build.ps1", "Import-Module $PSScriptRooT2\\build.ps1"),
+            ("f -Key c, a", "f -Key c a"),
+            ("f -Key c, a", "f -Key c, b"),
+            ("f -Key cc,a", "f -Key c,ca"),
+            ("git apply -p2", "git apply -p1"),
+            ("git apply -p2 --color=never", "git apply -p2 --color never"),
+            ("$x.Foreach($y)", "$x.Forsome($y)"),
+            ("[A+B]::C", "[A.B]::C"),
+            ("f -Be $c.D(1).E", "f -Be $c.D(2).E"),
+            ("function f { param($x) $x }", "function f { param($x) $y }"),
+            // One argument, and an argument with a switch.
+            ("a $b-c", "a $b -c"),
+            ("a $b.C-d", "a $b.C -d"),
+            ("a ${b}-c", "a ${b} -c"),
+            ("a \"x\"-c", "a \"x\" -c"),
+            ("a (b)-c", "a (b) -c"),
+            ("a -n:$x-c", "a -n:$x -c"),
+            ("a [int]-c", "a [int] -c"),
+            ("a $b+c", "a $b +c"),
+            ("a $b.C(1)-c", "a $b.C(1) -c"),
+            ("a $b.C(1)(2)", "a $b.C(1) (2)"),
+            // A `#` inside a word, and a comment.
+            ("a $b#c", "a $b #c"),
+            ("a $b#c", "a $b#d"),
+            ("a -b#c", "a -b #c"),
+            ("a $b.C#c d", "a $b.C#c e"),
+            // Behind `--%` everything is text, a `#` too.
+            ("cmd --% # hello", "cmd --% # goodbye"),
+            ("f $a\\b\ncmd --% # hello", "f $a\\b\ncmd --% # goodbye"),
+            ("f $a\\b\ncmd --% /p2 $x\\y, z # hello", "f $a\\b\ncmd --% /p2 $x\\y, z # goodbye"),
+        ] {
+            assert_ne!(shown(old), shown(new), "{old} / {new}");
+        }
+    }
+
+    #[test]
+    fn arguments_that_touch_are_one_word_with_its_text() {
+        for (source, word) in [("a $b-c", "$b-c"), ("a \"é\"-c", "\"é\"-c"), ("a $b#c", "$b#c"), ("a (b)-c", "(b)-c")] {
+            let tree: serde_json::Value = serde_json::from_str(&process_impl(source)).unwrap();
+            let mut found = Vec::new();
+            leaves(&tree, &mut found);
+            assert!(found.iter().any(|leaf| leaf == word), "{source}: {found:?}");
+        }
+        // Here PowerShell starts a new argument with or without a space, or a comment.
+        let hash = |source: &str| {
+            let tree: serde_json::Value = serde_json::from_str(&process_impl(source)).unwrap();
+            tree["children"].to_string().matches("generic_token").count()
+        };
+        for source in ["It \"x\"{ 1 }", "It -Skip{ 1 }", "f -p($x)", "f (b)#c", "$x = $b#c", "f $x>$y"] {
+            assert_eq!(hash(source), 0, "{source}");
+            assert_eq!(argument_words::without_false_comments(source), None, "{source}");
+        }
+    }
+
+    #[test]
+    fn the_width_of_the_space_between_arguments_is_not_content() {
+        let hash = |source: &str| {
+            let tree: serde_json::Value = serde_json::from_str(&process_impl(source)).unwrap();
+            tree["structural_hash"].as_str().expect(source).to_string()
+        };
+        assert_eq!(hash("It \"x\" -Skip { 1 }"), hash("It   \"x\"  -Skip    { 1 }"));
+        assert_eq!(hash("f $a\\b c"), hash("f  $a\\b   c"));
+        assert_ne!(hash("f -Name:$x"), hash("f -Name $x"));
+        assert_ne!(hash("f \"a  b\""), hash("f \"a b\""));
+        assert_ne!(hash("f $a (1)"), hash("f $a(1)"));
+    }
+
+    #[test]
+    fn a_file_that_stays_unreadable_keeps_its_errors() {
+        for source in ["Import-Module $a\\b\n$x = (", "f $a\\b }", &format!("f $a\\b {}", "$(".repeat(5_000))] {
+            let (_, has_errors) = parse_source(source).unwrap();
+            assert!(has_errors, "{}", &source[..12]);
+        }
+    }
+
+    #[test]
+    fn only_arguments_are_written_as_words() {
+        // Text, comments, and values that are not arguments stay as they are.
+        for source in [
+            "\"see $root\\bin\"",
+            "'f $root\\bin'",
+            "# f $root\\bin, a",
+            "<# f $root\\bin #>",
+            "@\"\nf $root\\bin\n\"@",
+            "$x = $a/$b",
+            "return $a/$b",
+            "if ($a/$b) { $c-$d }",
+            "@{ a = $b/$c; d = 1, 2 }",
+            "f $a $b.c $d[1] $e.F(1) @splat -Name:$x -1",
+            "[Parameter(Mandatory=$true, Position=0)]",
+        ] {
+            assert_eq!(argument_words::readable(source), None, "{source}");
+        }
     }
 
     #[test]
@@ -739,6 +991,10 @@ mod depth_limit_tests {
     use super::*;
 
     fn error_of(out: &str) -> Option<String> {
+        // A tree can nest deeper than serde_json reads by default; an envelope never does.
+        if !out.starts_with("{\"error\"") {
+            return None;
+        }
         let v: serde_json::Value = serde_json::from_str(out).expect("valid JSON");
         v.get("error").and_then(|e| e.as_str()).map(str::to_string)
     }
@@ -757,6 +1013,33 @@ mod depth_limit_tests {
                 assert!(!message.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn long_chains_and_sums_are_read() {
+        for (shape, expression) in [
+            ("sum", vec!["1"; 151].join(" + ")),
+            ("chain", format!("$q{}", ".F(1)".repeat(60))),
+        ] {
+            let source = format!("$x = {}\n", expression);
+            let out = process_impl(&source);
+            assert_eq!(error_of(&out), None, "{shape}");
+            assert!(json_depth(&out) > 128, "{shape}: depth {}", json_depth(&out));
+        }
+    }
+
+    #[test]
+    fn a_broken_file_keeps_the_depth_every_reader_takes() {
+        let input = format!("{}{}", "(".repeat(256), ")".repeat(256));
+        let out = process_impl(&input);
+        assert!(json_depth(&out) <= MAX_BROKEN_JSON_DEPTH, "depth {}", json_depth(&out));
+    }
+
+    #[test]
+    fn a_tree_past_the_limit_is_an_error() {
+        let source = format!("$x = {}\n", vec!["1"; 2 * MAX_TREE_DEPTH].join(" + "));
+        let out = process_impl(&source);
+        assert!(error_of(&out).is_some_and(|message| !message.is_empty()));
     }
 
     #[test]
