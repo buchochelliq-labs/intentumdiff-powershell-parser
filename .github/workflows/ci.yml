@@ -48,7 +48,7 @@ jobs:
           # commit a8ee1aa5; previously #10, plugin SDK v0.0.3-beta.1). Move this pin with
           # every reviewed component change.
           $actual = (Get-FileHash -Algorithm SHA256 $components[0].FullName).Hash.ToLowerInvariant()
-          $expected = '95752a8d41575479afacf0fcde55b13b472920fb8183fc961a0f3b21de87236d'
+          $expected = '02556502213c9c4a0dbe382421198bb5a9678a937430e5963f1fe15afe06889b'
           if ($actual -ne $expected) { throw "Unreviewed PowerShell Wasm: expected $expected, got $actual" }
 
           # This job is no longer gated on vulnerable Wasmtime 47.0.3. The
